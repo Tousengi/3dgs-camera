@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>3D高斯运镜</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg: #111; --panel: #1b1b1b; --line: #333; --text: #ddd; --dim: #888; --accent: #6cf; --key: #fc6; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px -apple-system, "PingFang SC", sans-serif; overflow: hidden; }
+  .app { display: flex; height: 100%; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .stage { flex: 1; position: relative; display: grid; place-items: center; min-height: 0; }
+  #cv { display: block; outline: 1px solid #2a2a2a; cursor: grab; touch-action: none; }
+  #cv.drag { cursor: grabbing; }
+  #cv.transparent { background: repeating-conic-gradient(#2a2a2a 0 25%, #1f1f1f 0 50%) 0 0 / 24px 24px; }
+  #cv.black { background: #000; } #cv.white { background: #fff; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; color: #777; font-size: 15px; pointer-events: none; text-align: center; line-height: 1.9; }
+  #busy { position: absolute; inset: 0; display: none; place-items: center; background: rgba(0,0,0,.55); font-size: 16px; color: #fff; }
+  #busy.on { display: grid; }
+
+  .timeline { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 16px 14px; user-select: none; }
+  .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .bar .time { font-variant-numeric: tabular-nums; color: var(--accent); min-width: 120px; }
+  .bar .sp { flex: 1; }
+  .bar input[type=number] { width: 56px; }
+  .track { position: relative; height: 46px; margin-top: 10px; background: #151515; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+  .tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid #262626; }
+  .tick span { position: absolute; top: 2px; left: 3px; font-size: 10px; color: #555; }
+  .kf { position: absolute; top: 18px; width: 14px; height: 14px; margin-left: -7px; background: var(--key); transform: rotate(45deg); border-radius: 2px; cursor: ew-resize; box-shadow: 0 0 0 2px #151515; }
+  .kf.sel { background: #fff; box-shadow: 0 0 0 2px var(--accent); }
+  #playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--accent); pointer-events: none; }
+
+  aside { width: 300px; background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 14px 16px 24px; box-sizing: border-box; }
+  h1 { font-size: 15px; margin: 0 0 4px; }
+  h2 { font-size: 12px; color: var(--dim); font-weight: 600; margin: 20px 0 8px; letter-spacing: .05em; }
+  label { display: block; margin: 10px 0 4px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row > * { min-width: 0; }
+  input[type=range] { flex: 1; }
+  .val { width: 96px; text-align: right; font-variant-numeric: tabular-nums; color: var(--accent); font-size: 12px; }
+  select, button, input[type=number], input[type=text] { padding: 6px 8px; border-radius: 6px; border: 1px solid #444; background: #2a2a2a; color: #eee; font: inherit; }
+  select, input[type=text] { width: 100%; box-sizing: border-box; }
+  button { cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: #666; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #1d4d73; border-color: #2c6a9a; width: 100%; padding: 9px; margin-top: 12px; font-size: 14px; }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+  .hint { color: var(--dim); font-size: 12px; line-height: 1.6; margin-top: 6px; }
+  .hint b { color: #bbb; font-weight: 500; }
+  #status { margin-top: 10px; color: var(--key); min-height: 1.4em; line-height: 1.5; word-break: break-all; }
+  progress { width: 100%; margin-top: 10px; display: none; }
+  progress.on { display: block; }
+  #drop { position: fixed; inset: 0; background: rgba(40,120,255,.18); border: 4px dashed #5af; display: none; place-items: center; font-size: 24px; color: #fff; z-index: 10; pointer-events: none; }
+  body.dragging #drop { display: grid; }
+</style>
+<script type="importmap">{"imports":{"three":"./node_modules/three/build/three.module.js","three/addons/":"./node_modules/three/examples/jsm/","@sparkjsdev/spark":"./node_modules/@sparkjsdev/spark/dist/spark.module.js"}}</script>
+</head>
+<body>
+<div id="drop">松开即可载入（图片会先生成 3D，约 10–20 秒）</div>
+<div class="app">
+  <main>
+    <div class="stage" id="stage">
+      <canvas id="cv"></canvas>
+      <div id="empty">在右边选一个素材，或者把图片 / .ply 拖进窗口</div>
+      <div id="busy"></div>
+    </div>
+    <div class="timeline">
+      <div class="bar">
+        <button id="play" title="空格">▶ 播放</button>
+        <span class="time" id="time">0.00 / 4.00 秒</span>
+        <button id="addKey" title="K">◆ 添加关键帧</button>
+        <button id="updKey" disabled>更新所选</button>
+        <button id="delKey" disabled title="Delete">删除所选</button>
+        <button id="copyKey" disabled title="⌘C　复制选中的关键帧">复制所选</button>
+        <button id="pasteKey" disabled title="⌘V　粘贴到播放头位置（那里已有关键帧就覆盖）">粘贴到播放头</button>
+        <span class="sp"></span>
+        <span>总长</span><input id="dur" type="number" min="0.5" max="120" step="0.5" value="4"><span>秒</span>
+        <select id="interp" style="width:auto">
+          <option value="ease">每个关键帧缓入缓出</option>
+          <option value="smooth">连续平滑（不停顿）</option>
+        </select>
+      </div>
+      <div class="track" id="track"><div id="ticks"></div><div id="keys"></div><div id="playhead"></div></div>
+    </div>
+  </main>
+
+  <aside>
+    <h1>3D高斯运镜</h1>
+
+    <h2>素材</h2>
+    <select id="scene"></select>
+    <button id="pick" style="width:100%;margin-top:6px">选择图片或 .ply…</button>
+    <input id="file" type="file" accept="image/*,.heic,.ply" hidden>
+
+    <h2>镜头</h2>
+    <div class="hint">
+      <b>按下拖动</b> 环绕　<b>双指滑动</b> 平移镜头<br>
+      <b>双指捏合</b> 推近拉远（围绕中心）<br>
+      <b>Option + 双指滑动</b> 整个画面一起平移<br>
+      按住 <b>Option</b> 拖动或捏合是微调
+    </div>
+    <label>视角（越小越像长焦）</label>
+    <div class="row"><input id="fov" type="range" min="5" max="120" step="0.1"><span class="val" id="fovV"></span></div>
+    <label>画面旋转</label>
+    <div class="row"><input id="roll" type="range" min="-45" max="45" step="0.1" value="0"><span class="val" id="rollV"></span></div>
+    <label>整个画面平移（Option + 双指滑动）</label>
+    <div class="row"><span class="val" id="shiftV" style="flex:1;width:auto;text-align:left"></span><button id="center">归零</button></div>
+    <div class="btns">
+      <button id="home" title="回到拍照时的位置和视角">回到原图视角</button>
+      <button id="fill" title="把视角收窄，让原图宽度刚好铺满画面">原图铺满宽度</button>
+    </div>
+
+    <h2>画面</h2>
+    <label>尺寸</label>
+    <select id="size">
+      <option value="2880x2160">2880×2160（4:3）</option>
+      <option value="3840x2160">3840×2160（16:9 4K）</option>
+      <option value="1920x1080">1920×1080（16:9）</option>
+      <option value="2160x3840">2160×3840（9:16 竖屏 4K）</option>
+      <option value="1080x1920">1080×1920（9:16 竖屏）</option>
+      <option value="orig">原图比例</option>
+      <option value="custom">自定义…</option>
+    </select>
+    <div class="row" id="customRow" style="display:none;margin-top:6px">
+      <input id="cw" type="number" min="16" max="8192" step="2" value="2880" style="flex:1">×<input id="ch" type="number" min="16" max="8192" step="2" value="2160" style="flex:1">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div style="flex:1"><label style="margin-top:0">帧率</label>
+        <select id="fps"><option>60</option><option>30</option><option>25</option><option>24</option></select></div>
+      <div style="flex:1"><label style="margin-top:0">背景</label>
+        <select id="bg"><option value="transparent">透明</option><option value="black">黑色</option><option value="white">白色</option></select></div>
+    </div>
+
+    <h2>导出</h2>
+    <label>格式</label>
+    <select id="fmt">
+      <option value="mov">MOV（ProRes 4444，可透明，适合达芬奇）</option>
+      <option value="mp4">MP4（H.264，体积小，不透明）</option>
+    </select>
+    <label>文件名</label>
+    <input id="fname" type="text" placeholder="素材名">
+    <button class="primary" id="export">导出到「下载」</button>
+    <progress id="prog" max="1" value="0"></progress>
+    <div id="status"></div>
+  </aside>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), stage = $("stage");
+const renderer = new THREE.WebGLRenderer({ canvas: cv, antialias: false, preserveDrawingBuffer: true, alpha: true });
+renderer.setPixelRatio(1);
+const scene = new THREE.Scene();
+const spark = new SparkRenderer({ renderer, enableLod: false, sortRadial: false, blurAmount: 0.3, maxPixelRadius: 1024 });
+scene.add(spark);
+const camera = new THREE.PerspectiveCamera(50, 4 / 3, 0.001, 10000);
+const raf = () => new Promise((r) => requestAnimationFrame(r));
+const DEG = Math.PI / 180;
+
+let lib = [], cur = null, mesh = null, exporting = false, cancelExport = false;
+// camera rig: a target point, orbit angles + distance around it, lens and roll,
+// plus sx/sy = the whole picture slid sideways/up (lens shift, in frame heights; no parallax)
+const view = { target: new THREE.Vector3(0, 0, -1), yaw: 0, pitch: 0, dist: 1, fov: 50, roll: 0, sx: 0, sy: 0 };
+let keys = [], sel = -1, time = 0, playing = false, clip = null;
+
+// ---------------------------------------------------------------- settings
+const S = JSON.parse(localStorage.getItem("yunjing:settings") || "{}");
+for (const id of ["size", "cw", "ch", "fps", "bg", "fmt", "interp"]) if (S[id] != null) $(id).value = S[id];
+function saveSettings() {
+  const o = {}; for (const id of ["size", "cw", "ch", "fps", "bg", "fmt", "interp"]) o[id] = $(id).value;
+  localStorage.setItem("yunjing:settings", JSON.stringify(o));
+}
+function outSize() {
+  const v = $("size").value;
+  if (v === "custom") return [Math.max(16, +$("cw").value | 0), Math.max(16, +$("ch").value | 0)];
+  if (v === "orig") { const w = cur ? cur.w : 1125, h = cur ? cur.h : 2000, s = Math.min(1, 4096 / Math.max(w, h)); return [Math.round(w * s / 2) * 2, Math.round(h * s / 2) * 2]; }
+  return v.split("x").map(Number);
+}
+function bgMode() { return $("fmt").value === "mp4" && $("bg").value === "transparent" ? "black" : $("bg").value; }
+
+// ---------------------------------------------------------------- view <-> camera
+function snap() { return { target: view.target.toArray(), yaw: view.yaw, pitch: view.pitch, dist: view.dist, fov: view.fov, roll: view.roll, sx: view.sx, sy: view.sy }; }
+function setView(v) {
+  view.target.fromArray(v.target); view.yaw = v.yaw; view.pitch = v.pitch; view.dist = v.dist; view.fov = v.fov; view.roll = v.roll;
+  view.sx = v.sx ?? 0; view.sy = v.sy ?? 0;
+  syncSliders();
+}
+function applyCamera() {
+  const cp = Math.cos(view.pitch);
+  const off = new THREE.Vector3(Math.sin(view.yaw) * cp, Math.sin(view.pitch), Math.cos(view.yaw) * cp).multiplyScalar(view.dist);
+  camera.position.copy(view.target).add(off);
+  camera.up.set(0, 1, 0); camera.lookAt(view.target); camera.rotateZ(view.roll * DEG);
+  camera.fov = view.fov; camera.updateProjectionMatrix();
+  if (view.sx || view.sy) {                      // lens shift: every pixel moves by the same amount
+    const e = camera.projectionMatrix.elements;
+    e[8] -= 2 * view.sx / camera.aspect; e[9] -= 2 * view.sy;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  }
+}
+function photoFov() { return 2 * Math.atan(cur.h / 2 / cur.fy) / DEG; }
+function homeView() { return { target: [0, 0, -cur.zmed], yaw: 0, pitch: 0, dist: cur.zmed, fov: photoFov(), roll: 0, sx: 0, sy: 0 }; }
+function syncSliders() {
+  $("fov").value = view.fov; $("roll").value = view.roll;
+  const f35 = 12 / Math.tan(view.fov * DEG / 2);
+  $("fovV").textContent = `${view.fov.toFixed(1)}° ≈${f35.toFixed(0)}mm`;
+  $("rollV").textContent = `${view.roll.toFixed(1)}°`;
+  const pct = (v) => `${v > 0.0005 ? "+" : v < -0.0005 ? "−" : ""}${Math.abs(v * 100).toFixed(1)}%`;
+  $("shiftV").textContent = `左右 ${pct(view.sx)}　上下 ${pct(view.sy)}（占画面高度）`;
+}
+
+// ---------------------------------------------------------------- keyframes
+const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+const CH = [(v) => v.target[0], (v) => v.target[1], (v) => v.target[2], (v) => v.yaw, (v) => v.pitch, (v) => Math.log(v.dist), (v) => v.fov, (v) => v.roll, (v) => v.sx ?? 0, (v) => v.sy ?? 0];
+// Monotone cubic (Fritsch–Carlson) slopes per channel, in value per second.
+// Never overshoots: two equal keys give a perfectly still hold, and the
+// camera never swings past a key before turning around.
+function slopes(ts, y) {
+  const n = y.length, d = [], m = new Array(n).fill(0);
+  for (let k = 0; k < n - 1; k++) d[k] = (y[k + 1] - y[k]) / Math.max(1e-6, ts[k + 1] - ts[k]);
+  m[0] = d[0] / 2; m[n - 1] = d[n - 2] / 2;
+  for (let k = 1; k < n - 1; k++) m[k] = d[k - 1] * d[k] > 0 ? (d[k - 1] + d[k]) / 2 : 0;
+  for (let k = 0; k < n - 1; k++) {
+    if (d[k] === 0) { m[k] = m[k + 1] = 0; continue; }
+    const a = m[k] / d[k], b = m[k + 1] / d[k], s = a * a + b * b;
+    if (s > 9) { const tau = 3 / Math.sqrt(s); m[k] = tau * a * d[k]; m[k + 1] = tau * b * d[k]; }
+  }
+  return m;
+}
+function hermite(y0, y1, m0, m1, h, s) {
+  const s2 = s * s, s3 = s2 * s;
+  return (2 * s3 - 3 * s2 + 1) * y0 + (s3 - 2 * s2 + s) * h * m0 + (-2 * s3 + 3 * s2) * y1 + (s3 - s2) * h * m1;
+}
+function sample(t) {
+  if (!keys.length) return snap();
+  if (keys.length === 1 || t <= keys[0].t) return structuredClone(keys[0].v);
+  if (t >= keys[keys.length - 1].t) return structuredClone(keys[keys.length - 1].v);
+  let i = 0; while (t > keys[i + 1].t) i++;
+  const ts = keys.map((k) => k.t), h = Math.max(1e-6, ts[i + 1] - ts[i]);
+  let u = (t - ts[i]) / h;
+  if ($("interp").value === "ease") u = ease(u);
+  const x = CH.map((f) => {
+    const y = keys.map((k) => f(k.v)), m = slopes(ts, y);
+    return hermite(y[i], y[i + 1], m[i], m[i + 1], h, u);
+  });
+  return { target: [x[0], x[1], x[2]], yaw: x[3], pitch: x[4], dist: Math.exp(x[5]), fov: x[6], roll: x[7], sx: x[8], sy: x[9] };
+}
+function storeKeys() {
+  if (!cur) return;
+  localStorage.setItem("yunjing:path:" + cur.id, JSON.stringify({ keys, dur: +$("dur").value }));
+}
+function duration() { return Math.max(0.5, +$("dur").value || 4); }
+function fpsVal() { return +$("fps").value; }
+
+function drawTimeline() {
+  const D = duration(), W = $("track").clientWidth;
+  const step = D <= 5 ? 0.5 : D <= 15 ? 1 : D <= 40 ? 2 : 5;
+  let h = "";
+  for (let t = 0; t <= D + 1e-6; t += step) h += `<div class="tick" style="left:${(t / D) * W}px"><span>${+t.toFixed(1)}</span></div>`;
+  $("ticks").innerHTML = h;
+  $("keys").innerHTML = keys.map((k, i) => `<div class="kf${i === sel ? " sel" : ""}" data-i="${i}" style="left:${(k.t / D) * W}px" title="${k.t.toFixed(2)} 秒"></div>`).join("");
+  $("playhead").style.left = `${(time / D) * W}px`;
+  $("time").textContent = `${time.toFixed(2)} / ${D.toFixed(2)} 秒`;
+  $("updKey").disabled = $("delKey").disabled = $("copyKey").disabled = sel < 0;
+  $("pasteKey").disabled = !clip || !cur;
+}
+function setTime(t, apply = true) {
+  time = Math.min(Math.max(0, t), duration());
+  if (apply && keys.length) setView(sample(time));
+  drawTimeline();
+}
+// put a key at the playhead (snapped to a frame); replaces a key already on that frame
+function putKey(v) {
+  const t = Math.round(time * fpsVal()) / fpsVal();
+  const i = keys.findIndex((k) => Math.abs(k.t - t) < 0.5 / fpsVal());
+  if (i >= 0) { keys[i].v = v; sel = i; }
+  else { keys.push({ t, v }); keys.sort((a, b) => a.t - b.t); sel = keys.findIndex((k) => k.t === t); }
+  storeKeys();
+}
+function addKey() {
+  if (!cur) return;
+  putKey(snap()); drawTimeline();
+}
+function copyKey() {
+  if (sel < 0) return;
+  clip = structuredClone(keys[sel].v); drawTimeline();
+}
+function pasteKey() {
+  if (!cur || !clip) return;
+  putKey(structuredClone(clip)); setView(clip); drawTimeline();
+}
+$("addKey").onclick = addKey;
+$("copyKey").onclick = copyKey;
+$("pasteKey").onclick = pasteKey;
+$("updKey").onclick = () => { if (sel >= 0) { keys[sel].v = snap(); storeKeys(); drawTimeline(); } };
+$("delKey").onclick = () => { if (sel >= 0) { keys.splice(sel, 1); sel = -1; storeKeys(); setTime(time); } };
+$("dur").onchange = () => { keys.forEach((k) => (k.t = Math.min(k.t, duration()))); storeKeys(); setTime(time); };
+$("interp").onchange = () => { saveSettings(); setTime(time); };
+
+// track: click/drag to scrub, drag a diamond to retime it
+$("track").addEventListener("pointerdown", (e) => {
+  if (!cur) return;
+  const r = $("track").getBoundingClientRect(), D = duration();
+  const tAt = (x) => Math.min(Math.max(0, ((x - r.left) / r.width) * D), D);
+  const kfEl = e.target.closest(".kf");
+  $("track").setPointerCapture(e.pointerId);
+  if (kfEl) {
+    sel = +kfEl.dataset.i; const k = keys[sel]; let moved = false;
+    setTime(k.t);
+    const mv = (ev) => {
+      moved = true; k.t = Math.round(tAt(ev.clientX) * fpsVal()) / fpsVal();
+      keys.sort((a, b) => a.t - b.t); sel = keys.indexOf(k); time = k.t; drawTimeline();
+    };
+    const up = () => { $("track").removeEventListener("pointermove", mv); $("track").removeEventListener("pointerup", up); if (moved) { storeKeys(); setTime(k.t); } };
+    $("track").addEventListener("pointermove", mv); $("track").addEventListener("pointerup", up);
+  } else {
+    sel = -1; setTime(tAt(e.clientX));
+    const mv = (ev) => setTime(tAt(ev.clientX));
+    const up = () => { $("track").removeEventListener("pointermove", mv); $("track").removeEventListener("pointerup", up); };
+    $("track").addEventListener("pointermove", mv); $("track").addEventListener("pointerup", up);
+  }
+});
+
+// play
+let lastT = 0;
+function togglePlay() {
+  if (!cur || exporting) return;
+  playing = !playing; $("play").textContent = playing ? "❚❚ 暂停" : "▶ 播放";
+  if (playing) { if (time >= duration() - 1e-3) setTime(0); lastT = performance.now(); }
+}
+$("play").onclick = togglePlay;
+
+// ---------------------------------------------------------------- trackpad / keyboard camera
+let drag = null;
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+cv.addEventListener("pointerdown", (e) => {
+  if (!cur || exporting || e.button !== 0) return;
+  cv.setPointerCapture(e.pointerId); cv.classList.add("drag");
+  drag = { x: e.clientX, y: e.clientY };
+});
+cv.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  const fine = e.altKey ? 0.2 : 1;
+  view.yaw -= dx * 0.003 * fine;
+  view.pitch = Math.min(Math.max(view.pitch + dy * 0.003 * fine, -1.5), 1.5);
+});
+const endDrag = () => { drag = null; cv.classList.remove("drag"); };
+cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
+// trackpad: two-finger swipe = pan the camera (picture follows the fingers), pinch = push in / pull out,
+// Option + swipe = slide the whole picture (no parallax).
+// pinch arrives as wheel + ctrlKey.
+cv.addEventListener("wheel", (e) => {
+  if (!cur || exporting) return;
+  e.preventDefault();
+  const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? cv.clientHeight : 1;
+  if (e.altKey && !e.ctrlKey) {
+    view.sx -= e.deltaX * px / cv.clientHeight; view.sy += e.deltaY * px / cv.clientHeight;
+    syncSliders(); return;
+  }
+  const fine = e.altKey ? 0.2 : 1;               // Option + pinch = fine
+  if (e.ctrlKey) {
+    view.dist *= Math.exp(e.deltaY * px * 0.01 * fine);
+    view.dist = Math.min(Math.max(view.dist, cur.zmed * 0.02), cur.zmed * 20);
+  } else {
+    const per = (2 * view.dist * Math.tan(view.fov * DEG / 2)) / cv.clientHeight * fine;
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+    view.target.addScaledVector(right, e.deltaX * px * per).addScaledVector(up, -e.deltaY * px * per);
+  }
+}, { passive: false });
+
+addEventListener("keydown", (e) => {
+  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === " ") { e.preventDefault(); togglePlay(); return; }
+  if ((e.metaKey || e.ctrlKey) && k === "c") { if (sel >= 0) { e.preventDefault(); copyKey(); } return; }
+  if ((e.metaKey || e.ctrlKey) && k === "v") { if (clip) { e.preventDefault(); pasteKey(); } return; }
+  if (e.metaKey || e.ctrlKey) return;
+  if (k === "k") { addKey(); return; }
+  if ((k === "delete" || k === "backspace") && sel >= 0) { $("delKey").onclick(); return; }
+});
+
+$("fov").oninput = () => { view.fov = +$("fov").value; syncSliders(); };
+$("roll").oninput = () => { view.roll = +$("roll").value; syncSliders(); };
+$("home").onclick = () => { if (cur) setView(homeView()); };
+$("center").onclick = () => { view.sx = view.sy = 0; syncSliders(); };
+$("fill").onclick = () => {
+  if (!cur) return;
+  const [W, H] = outSize();
+  const tanH = (cur.w / 2) / cur.fy;                  // half-width of the photo at unit depth
+  view.fov = 2 * Math.atan(tanH * H / W) / DEG; syncSliders();
+};
+
+// ---------------------------------------------------------------- canvas size
+function fit() {
+  if (exporting) return;
+  const [W, H] = outSize();
+  const r = stage.getBoundingClientRect(), pad = 24;
+  const s = Math.min((r.width - pad * 2) / W, (r.height - pad * 2) / H);
+  const cw = Math.max(1, Math.floor(W * s)), ch = Math.max(1, Math.floor(H * s));
+  cv.style.width = cw + "px"; cv.style.height = ch + "px";
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  renderer.setSize(Math.round(cw * dpr), Math.round(ch * dpr), false);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+  cv.className = bgMode();
+  const bg = bgMode();
+  renderer.setClearColor(bg === "white" ? 0xffffff : 0x000000, bg === "transparent" ? 0 : 1);
+  drawTimeline();
+}
+new ResizeObserver(fit).observe(stage);
+for (const id of ["size", "cw", "ch", "bg", "fmt", "fps"]) $(id).addEventListener("change", () => {
+  $("customRow").style.display = $("size").value === "custom" ? "flex" : "none";
+  if (id === "fmt" && $("fmt").value === "mp4" && $("bg").value === "transparent") $("bg").value = "black";
+  saveSettings(); fit();
+});
+$("customRow").style.display = $("size").value === "custom" ? "flex" : "none";
+
+// ---------------------------------------------------------------- render loop
+let prev = performance.now();
+function loop(now) {
+  const dt = Math.min(0.1, (now - prev) / 1000); prev = now;
+  if (!exporting && cur) {
+    if (playing) {
+      time += dt;
+      if (time >= duration()) { time = duration(); togglePlay(); }
+      setTime(time);
+    }
+    applyCamera();
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------------------------------------------------------------- scenes
+function busy(msg) { $("busy").textContent = msg || ""; $("busy").classList.toggle("on", !!msg); }
+async function loadLibrary(selectId) {
+  lib = await (await fetch("api/library")).json();
+  const folder = lib.filter((m) => m.lib), mine = lib.filter((m) => !m.lib);
+  const opt = (m) => `<option value="${m.id}">${m.name}</option>`;
+  $("scene").innerHTML = `<option value="">— 选择素材 —</option>` +
+    (folder.length ? `<optgroup label="素材文件夹">${folder.map(opt).join("")}</optgroup>` : "") +
+    (mine.length ? `<optgroup label="拖进来生成的">${mine.map(opt).join("")}</optgroup>` : "");
+  const want = selectId || localStorage.getItem("yunjing:last");
+  if (want && lib.some((m) => m.id === want)) { $("scene").value = want; await loadScene(want); }
+}
+async function loadScene(id) {
+  const m = lib.find((x) => x.id === id); if (!m) return;
+  busy(`正在载入 ${m.name} …`);
+  playing = false; $("play").textContent = "▶ 播放";
+  try {
+    if (mesh) { scene.remove(mesh); mesh.dispose?.(); mesh = null; }
+    mesh = new SplatMesh({ url: m.ply }); mesh.quaternion.set(1, 0, 0, 0); scene.add(mesh);
+    await mesh.initialized;
+    cur = m; localStorage.setItem("yunjing:last", id);
+    $("empty").style.display = "none";
+    if (!$("fname").value || $("fname").dataset.auto === "1") { $("fname").value = m.name; $("fname").dataset.auto = "1"; }
+    const saved = JSON.parse(localStorage.getItem("yunjing:path:" + id) || "null");
+    keys = saved ? saved.keys : []; if (saved) $("dur").value = saved.dur;
+    sel = -1; time = 0;
+    setView(keys.length ? sample(0) : homeView());
+    fit();
+  } catch (e) { $("status").textContent = "载入失败：" + e; }
+  busy("");
+}
+$("scene").onchange = () => { $("scene").blur(); if ($("scene").value) loadScene($("scene").value); };
+$("fname").oninput = () => ($("fname").dataset.auto = "0");
+
+async function ingest(file) {
+  busy(file.name.toLowerCase().endsWith(".ply") ? `正在读取 ${file.name} …` : `正在用 ml-sharp 生成 3D：${file.name}（约 10–20 秒）`);
+  try {
+    const r = await fetch("api/process", { method: "POST", headers: { "X-Filename": encodeURIComponent(file.name) }, body: file });
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
+    busy(""); await loadLibrary(j.id);
+  } catch (e) { busy(""); $("status").textContent = "处理失败：" + e.message; }
+}
+$("pick").onclick = () => $("file").click();
+$("file").onchange = () => { if ($("file").files[0]) ingest($("file").files[0]); $("file").value = ""; };
+let dragDepth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; document.body.classList.add("dragging"); });
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dragging"); } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => {
+  e.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging");
+  const f = e.dataTransfer.files[0]; if (f && !exporting) ingest(f);
+});
+
+// ---------------------------------------------------------------- export
+async function settle() {
+  for (let i = 0; i < 60; i++) {
+    renderer.render(scene, camera); await raf();
+    if (i >= 2 && !spark.sorting && !spark.sortDirty) break;
+  }
+  renderer.render(scene, camera);
+}
+function lockUI(on) {
+  for (const el of document.querySelectorAll("aside select, aside input, aside button:not(#export), .bar button, .bar input, .bar select")) el.disabled = on;
+  $("export").textContent = on ? "取消导出" : "导出到「下载」";
+  $("prog").classList.toggle("on", on);
+}
+$("export").onclick = async () => {
+  if (exporting) { cancelExport = true; return; }
+  if (!cur) { $("status").textContent = "先选一个素材"; return; }
+  const [W, H] = outSize(), fps = fpsVal(), N = Math.round(duration() * fps) + 1;   // includes the last keyframe
+  const bg = bgMode(), format = $("fmt").value;
+  const before = snap();
+  exporting = true; cancelExport = false; playing = false; $("play").textContent = "▶ 播放"; lockUI(true);
+  $("status").textContent = `准备导出 ${W}×${H}，${fps} fps，${N} 帧 …`;
+  let id = null;
+  try {
+    id = (await (await fetch("api/export/start", { method: "POST", body: JSON.stringify({ name: $("fname").value.trim() || cur.name, fps, format, w: W, h: H }) })).json()).id;
+    renderer.setSize(W, H, false); camera.aspect = W / H;
+    renderer.setClearColor(bg === "white" ? 0xffffff : 0x000000, bg === "transparent" ? 0 : 1);
+    const t0 = performance.now(); let pending = null;
+    for (let i = 0; i < N; i++) {
+      if (cancelExport) break;
+      time = i / fps; setView(keys.length ? sample(time) : before); applyCamera();
+      await settle();
+      const blob = await new Promise((r) => cv.toBlob(r, "image/png"));
+      if (pending) await pending;
+      pending = fetch(`api/export/frame?id=${id}&i=${i}`, { method: "POST", body: blob }).then((r) => { if (!r.ok) throw new Error("上传第 " + i + " 帧失败"); });
+      const el = (performance.now() - t0) / 1000, eta = (el / (i + 1)) * (N - i - 1);
+      $("prog").value = (i + 1) / N; drawTimeline();
+      $("status").textContent = `渲染 ${i + 1} / ${N} 帧，还要约 ${Math.ceil(eta)} 秒`;
+    }
+    if (pending) await pending;
+    if (cancelExport) {
+      await fetch(`api/export/cancel?id=${id}`, { method: "POST" });
+      $("status").textContent = "已取消";
+    } else {
+      $("status").textContent = "正在编码视频 …";
+      const r = await fetch(`api/export/finish?id=${id}`, { method: "POST" }); const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      $("status").textContent = `已导出：${j.path}`;
+    }
+  } catch (e) {
+    if (id) fetch(`api/export/cancel?id=${id}`, { method: "POST" });
+    $("status").textContent = "导出失败：" + e.message;
+  }
+  exporting = false; lockUI(false);
+  setView(keys.length ? sample(Math.min(time, duration())) : before);
+  fit();
+};
+
+addEventListener("resize", drawTimeline);
+syncSliders();
+loadLibrary();
+</script>
+</body>
+</html>
